@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -357,6 +358,43 @@ def listen_remote_ntfy() -> None:
             time.sleep(3.0)
 
 
+def send_heartbeats() -> None:
+    """
+    Avisa al hub en la nube, cada 15s, de que la Mac está despierta y ACTIVA
+    (tapa abierta o modo remoto). El hub usa estos latidos para confirmar que el
+    encendido remoto funcionó y, si no llegan, repetir el ciclo de corriente del
+    enchufe 'Laptop'. Dormida no se envía nada.
+    """
+    load_dotenv(ENV_PATH, override=True)
+    hub_url = os.getenv("HUB_URL", "https://miscamaras.onrender.com").rstrip("/")
+    api_key = os.getenv("MAC_API_KEY", "774921").strip()
+    interval = float(os.getenv("MAC_HEARTBEAT_SECONDS", "15"))
+    while True:
+        try:
+            closed = is_lid_closed()
+            remote = is_remote_awake()
+            if closed is False or remote:
+                batt, ac = get_power_info()
+                params = urllib.parse.urlencode(
+                    {
+                        "key": api_key,
+                        "lid": "closed" if closed else "open",
+                        "remote": "1" if remote else "0",
+                        "batt": "" if batt is None else str(batt),
+                        "ac": "" if ac is None else ("1" if ac else "0"),
+                    }
+                )
+                req = urllib.request.Request(
+                    f"{hub_url}/api/mac-heartbeat?{params}",
+                    headers={"User-Agent": "MacRemoteControl/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    resp.read()
+        except Exception as exc:
+            logger.debug("Latido al hub no enviado: %s", exc)
+        time.sleep(interval)
+
+
 def run_daemon() -> None:
     load_dotenv(ENV_PATH, override=True)
     max_limit = int(os.getenv("MAX_BATTERY_LIMIT", "80"))
@@ -364,6 +402,7 @@ def run_daemon() -> None:
         "Iniciando monitor de tapa + modo remoto + límite de batería (%d%%) para Wyze...", max_limit
     )
     threading.Thread(target=listen_remote_ntfy, daemon=True).start()
+    threading.Thread(target=send_heartbeats, daemon=True).start()
     try:
         client = get_client()
         discover_devices(client)

@@ -20,6 +20,7 @@ import random
 import secrets
 import shutil
 import sys
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -274,44 +275,245 @@ def set_front_light_plug(turn_on: bool) -> bool:
     return False
 
 
-def set_mac_wyze_plugs(turn_on: bool) -> bool:
-    """Enciende o apaga los plugs 'Laptop' y 'Fan' desde la nube 24/7 para despertar/dormir la Mac."""
+_MAC_PLUGS_LOCK = threading.Lock()
+
+
+def set_mac_wyze_plugs(turn_on: bool, only: Optional[tuple] = None) -> bool:
+    """Enciende o apaga los plugs 'Laptop' y 'Fan' desde la nube 24/7 para despertar/dormir la Mac.
+
+    `only` limita la acción a los plugs con esos nombres (p. ej. ("Laptop",) para el
+    ciclo de corriente que vuelve a despertar la Mac sin tocar el 'Fan').
+    """
     load_dotenv(ENV_PATH, override=False)
     mac_plugs = [
         ("Laptop", os.getenv("WYZE_LAPTOP_PLUG_MAC", "80482CA693BA").strip(), "WLPP1CFH"),
         ("Fan", os.getenv("WYZE_FAN_PLUG_MAC", "2CAA8E5885E3").strip(), "WLPP1"),
     ]
-    for attempt in (1, 2):
-        try:
-            cache = load_json_file(WYZE_CACHE_PATH)
-            if attempt == 1 and cache.get("access_token"):
-                client = WyzeClient(
-                    token=cache["access_token"],
-                    refresh_token=cache.get("refresh_token"),
-                    timeout=10,
-                )
-            else:
-                client = WyzeClient(
-                    email=os.getenv("WYZE_EMAIL", "").strip(),
-                    password=os.getenv("WYZE_PASSWORD", "").strip(),
-                    key_id=os.getenv("WYZE_KEY_ID", "").strip(),
-                    api_key=os.getenv("WYZE_API_KEY", "").strip(),
-                    timeout=15,
-                )
-                cache["access_token"] = client._token
-                cache["refresh_token"] = client._refresh_token
-                save_json_file(WYZE_CACHE_PATH, cache)
-
-            for name, pmac, pmodel in mac_plugs:
-                if turn_on:
-                    client.plugs.turn_on(device_mac=pmac, device_model=pmodel)
+    if only:
+        wanted = {n.lower() for n in only}
+        mac_plugs = [p for p in mac_plugs if p[0].lower() in wanted]
+    # Las órdenes se serializan: una orden cancelada que siga en curso en su hilo
+    # nunca puede aplicarse DESPUÉS de la orden más reciente.
+    with _MAC_PLUGS_LOCK:
+        for attempt in (1, 2):
+            try:
+                cache = load_json_file(WYZE_CACHE_PATH)
+                if attempt == 1 and cache.get("access_token"):
+                    client = WyzeClient(
+                        token=cache["access_token"],
+                        refresh_token=cache.get("refresh_token"),
+                        timeout=10,
+                    )
                 else:
-                    client.plugs.turn_off(device_mac=pmac, device_model=pmodel)
-                logger.info("💻 Wyze Mac Plug '%s' (%s) -> %s", name, pmac, "ON" if turn_on else "OFF")
+                    client = WyzeClient(
+                        email=os.getenv("WYZE_EMAIL", "").strip(),
+                        password=os.getenv("WYZE_PASSWORD", "").strip(),
+                        key_id=os.getenv("WYZE_KEY_ID", "").strip(),
+                        api_key=os.getenv("WYZE_API_KEY", "").strip(),
+                        timeout=15,
+                    )
+                    cache["access_token"] = client._token
+                    cache["refresh_token"] = client._refresh_token
+                    save_json_file(WYZE_CACHE_PATH, cache)
+
+                for name, pmac, pmodel in mac_plugs:
+                    if turn_on:
+                        client.plugs.turn_on(device_mac=pmac, device_model=pmodel)
+                    else:
+                        client.plugs.turn_off(device_mac=pmac, device_model=pmodel)
+                    logger.info("💻 Wyze Mac Plug '%s' (%s) -> %s", name, pmac, "ON" if turn_on else "OFF")
+                return True
+            except Exception as exc:
+                logger.warning("Intento %d falló al cambiar plugs de Mac: %s", attempt, exc)
+        return False
+
+
+def mac_api_key() -> str:
+    return os.getenv("MAC_API_KEY", "774921").strip()
+
+
+def publish_mac_ntfy(message: str) -> None:
+    """Publica 'despertar' / 'dormir' en el canal ntfy que escucha el daemon de la Mac."""
+    import urllib.request
+
+    urllib.request.urlopen(
+        f"https://ntfy.sh/raydel-mac-774921/publish?message={message}", timeout=5
+    ).read()
+
+
+class MacWakeSupervisor:
+    """
+    Comprueba que la Mac despertó de verdad tras 'encender' y, si no, repite el encendido.
+
+    La Mac dormida con la tapa cerrada solo despierta en el instante en que LLEGA la
+    corriente al plug 'Laptop'. Si ese instante se pierde, queda dormida con el plug
+    encendido y volver a pulsar 'encender' no hace nada (ya hay corriente). Por eso:
+
+    1. Tras encender los plugs se esperan latidos del daemon de la Mac
+       (GET /api/mac-heartbeat, que wyze_lid_daemon.py envía cada 15s mientras está activa).
+    2. Si no llegan, se corta el plug 'Laptop', se espera y se vuelve a encender para
+       provocar una nueva llegada de corriente. Se repite hasta MAC_WAKE_MAX_CYCLES veces.
+
+    El ciclo de corriente solo se usa cuando se sabe que la Mac envía latidos: con un
+    daemon antiguo (sin latidos) cortar el plug 'Laptop' dormiría una Mac que sí despertó.
+    MAC_WAKE_VERIFY = auto (por defecto: solo si ya se recibió algún latido) | 1 | 0.
+    """
+
+    def __init__(self) -> None:
+        load_dotenv(ENV_PATH, override=False)
+        self.verify_mode = os.getenv("MAC_WAKE_VERIFY", "auto").strip().lower()
+        self.window_s = float(os.getenv("MAC_WAKE_WINDOW_SECONDS", "90"))
+        self.settle_s = float(os.getenv("MAC_WAKE_SETTLE_SECONDS", "20"))
+        self.cycle_off_s = float(os.getenv("MAC_WAKE_CYCLE_OFF_SECONDS", "20"))
+        self.max_cycles = int(os.getenv("MAC_WAKE_MAX_CYCLES", "3"))
+
+        self.heartbeat_seen = False
+        self.last_heartbeat_ts = 0.0
+        self.last_heartbeat_mono = 0.0
+        self.last_heartbeat_info: Dict[str, Any] = {}
+        self.beats_since_power_on = 0
+
+        self.task: Optional[asyncio.Task] = None
+        self.state = "idle"
+        self.detail = "Sin órdenes de encendido desde que arrancó el servidor."
+        self.cycles_done = 0
+        self.requested_ts = 0.0
+        self.resolved_ts = 0.0
+        self._laptop_cut = False
+
+    # -- latidos -----------------------------------------------------------
+    def record_heartbeat(self, info: Dict[str, Any]) -> None:
+        self.heartbeat_seen = True
+        self.last_heartbeat_ts = time.time()
+        self.last_heartbeat_mono = time.monotonic()
+        self.last_heartbeat_info = info
+        self.beats_since_power_on += 1
+
+    def verification_enabled(self) -> bool:
+        if self.verify_mode in ("1", "true", "on", "yes"):
             return True
-        except Exception as exc:
-            logger.warning("Intento %d falló al cambiar plugs de Mac: %s", attempt, exc)
-    return False
+        if self.verify_mode in ("0", "false", "off", "no"):
+            return False
+        return self.heartbeat_seen
+
+    # -- estado ------------------------------------------------------------
+    def _set_state(self, state: str, detail: str) -> None:
+        self.state = state
+        self.detail = detail
+        if state != "verifying":
+            self.resolved_ts = time.time()
+        logger.info("💻 Encendido de la Mac: %s — %s", state, detail)
+
+    def snapshot(self) -> Dict[str, Any]:
+        age = round(time.time() - self.last_heartbeat_ts, 1) if self.heartbeat_seen else None
+        return {
+            "state": self.state,
+            "detail": self.detail,
+            "cycles_done": self.cycles_done,
+            "max_cycles": self.max_cycles,
+            "verification_enabled": self.verification_enabled(),
+            "requested_ts": int(self.requested_ts) or None,
+            "resolved_ts": int(self.resolved_ts) or None,
+            "heartbeat_seen": self.heartbeat_seen,
+            "last_heartbeat_age_s": age,
+            "last_heartbeat": self.last_heartbeat_info or None,
+        }
+
+    # -- órdenes -----------------------------------------------------------
+    def cancel(self) -> None:
+        if self.task and not self.task.done():
+            self.task.cancel()
+        self.task = None
+
+    def note_power_off(self, ok: bool) -> None:
+        self._laptop_cut = False
+        self.cancel()
+        self.cycles_done = 0
+        self.requested_ts = time.time()
+        if ok:
+            self._set_state("off", "Plugs 'Laptop' y 'Fan' apagados.")
+        else:
+            self._set_state("plugs_failed", "Wyze no aceptó la orden de apagar los plugs.")
+
+    def note_power_on(self, ok: bool) -> None:
+        self.cancel()
+        self.cycles_done = 0
+        self.requested_ts = time.time()
+        self.beats_since_power_on = 0
+        if not ok:
+            self._set_state("plugs_failed", "Wyze no aceptó la orden de encender los plugs.")
+            return
+        if not self.verification_enabled():
+            self._set_state(
+                "unverified",
+                "Plugs encendidos, pero sin confirmación: este servidor aún no ha recibido "
+                "latidos de la Mac (daemon sin actualizar o servidor recién reiniciado).",
+            )
+            return
+        self.state = "verifying"
+        self.detail = "Plugs encendidos; esperando latidos de la Mac."
+        self.task = asyncio.create_task(self._supervise())
+
+    def _awake_confirmed(self, power_on_mono: float) -> bool:
+        # Dos latidos tras el encendido, el último pasada la ventana de asentamiento:
+        # así un despertar breve que vuelve a dormirse no cuenta como encendida.
+        return (
+            self.beats_since_power_on >= 2
+            and self.last_heartbeat_mono >= power_on_mono + self.settle_s
+        )
+
+    async def _supervise(self) -> None:
+        power_on_mono = time.monotonic()
+        try:
+            while True:
+                deadline = power_on_mono + self.window_s
+                while time.monotonic() < deadline:
+                    if self._awake_confirmed(power_on_mono):
+                        self._set_state(
+                            "awake",
+                            "Mac despierta y confirmada por latidos"
+                            + (f" tras {self.cycles_done} ciclo(s) de corriente." if self.cycles_done else "."),
+                        )
+                        return
+                    await asyncio.sleep(1.0)
+
+                if self.cycles_done >= self.max_cycles:
+                    self._set_state(
+                        "failed",
+                        f"La Mac no respondió tras {self.cycles_done} ciclo(s) de corriente. "
+                        "Los plugs quedan encendidos; puede estar sin batería o en la pantalla de inicio de sesión.",
+                    )
+                    return
+
+                self.cycles_done += 1
+                self.detail = (
+                    f"Sin latidos: ciclo de corriente {self.cycles_done}/{self.max_cycles} en el plug 'Laptop'."
+                )
+                logger.info("💻 Encendido de la Mac: %s", self.detail)
+                self._laptop_cut = True
+                await asyncio.to_thread(set_mac_wyze_plugs, False, ("Laptop",))
+                await asyncio.sleep(self.cycle_off_s)
+                ok_on = await asyncio.to_thread(set_mac_wyze_plugs, True)
+                if ok_on:
+                    self._laptop_cut = False
+                else:
+                    self._set_state(
+                        "plugs_failed",
+                        "Wyze no aceptó volver a encender los plugs durante el ciclo de corriente.",
+                    )
+                    return
+                self.beats_since_power_on = 0
+                power_on_mono = time.monotonic()
+        except asyncio.CancelledError:
+            # Si se cancela con el plug 'Laptop' cortado (p. ej. reinicio del servidor),
+            # no dejar la Mac sin corriente: 'apagar' limpia _laptop_cut antes de cancelar.
+            if self._laptop_cut:
+                self._laptop_cut = False
+                try:
+                    set_mac_wyze_plugs(True)
+                except Exception:
+                    pass
+            raise
 
 
 def is_any_human_entry(entry: Dict[str, Any]) -> bool:
@@ -1335,35 +1537,83 @@ async def api_admin_approve_device(request: web.Request) -> web.Response:
 
 
 async def api_mac_power(request: web.Request) -> web.Response:
-    """Endpoint 24/7 en la nube para Encender o Apagar la Mac desde Atajos de iPhone (5G/Wi-Fi)."""
+    """Endpoint 24/7 en la nube para Encender o Apagar la Mac desde Atajos de iPhone (5G/Wi-Fi).
+
+    Responde con el resultado REAL de la orden a Wyze. Al encender, además se vigila en
+    segundo plano que la Mac despierte (ver MacWakeSupervisor); con ?wait=N la respuesta
+    espera hasta N segundos a que esa comprobación termine.
+    """
     key = request.query.get("key", "").strip()
-    if key != "774921":
+    if key != mac_api_key():
         return web.json_response({"error": "Key inválida"}, status=403)
 
-    action = request.match_info.get("action", "encender").strip().lower()
-    turn_on = action in ("encender", "wake", "on", "despertar")
+    action = request.match_info.get("action", "").strip().lower()
+    if action in ("encender", "wake", "on", "despertar"):
+        turn_on = True
+    elif action in ("apagar", "sleep", "off", "dormir"):
+        turn_on = False
+    else:
+        return web.json_response({"error": f"Acción desconocida: {action}"}, status=404)
+
+    supervisor: MacWakeSupervisor = request.app["mac_wake"]
+    # Detener cualquier comprobación en curso antes de tocar los plugs.
+    supervisor._laptop_cut = False
+    supervisor.cancel()
 
     ok = await asyncio.to_thread(set_mac_wyze_plugs, turn_on)
 
     # Notificar también por ntfy a la Mac
-    ntfy_msg = "despertar" if turn_on else "dormir"
     try:
-        import urllib.request
-        await asyncio.to_thread(
-            lambda: urllib.request.urlopen(
-                f"https://ntfy.sh/raydel-mac-774921/publish?message={ntfy_msg}", timeout=5
-            ).read()
-        )
+        await asyncio.to_thread(publish_mac_ntfy, "despertar" if turn_on else "dormir")
     except Exception:
         pass
 
+    if turn_on:
+        supervisor.note_power_on(ok)
+        try:
+            wait_s = min(max(float(request.query.get("wait", "0")), 0.0), 600.0)
+        except ValueError:
+            wait_s = 0.0
+        wait_deadline = time.monotonic() + wait_s
+        while supervisor.state == "verifying" and time.monotonic() < wait_deadline:
+            await asyncio.sleep(1.0)
+    else:
+        supervisor.note_power_off(ok)
+
+    messages = {
+        "off": "💤 Mac apagada (Plugs Laptop y Fan OFF)",
+        "awake": "✅ Mac encendida y confirmada",
+        "verifying": "⚡ Plugs Laptop y Fan ON. Comprobando que la Mac despierte…",
+        "unverified": "⚡ Plugs Laptop y Fan ON, sin confirmación de la Mac",
+        "failed": "❌ Plugs ON pero la Mac no responde",
+        "plugs_failed": "❌ Wyze no aceptó la orden; los plugs no cambiaron",
+    }
     return web.json_response(
         {
-            "ok": ok,
+            "ok": ok and supervisor.state not in ("failed", "plugs_failed"),
+            "plugs_ok": ok,
             "action": "encender" if turn_on else "apagar",
-            "message": "✅ Mac encendida (Plugs Laptop y Fan ON)" if turn_on else "💤 Mac apagada (Plugs Laptop y Fan OFF)",
+            "state": supervisor.state,
+            "message": messages.get(supervisor.state, supervisor.detail),
+            "detail": supervisor.detail,
         }
     )
+
+
+async def api_mac_heartbeat(request: web.Request) -> web.Response:
+    """Latido del daemon de la Mac: indica que está despierta y activa."""
+    if request.query.get("key", "").strip() != mac_api_key():
+        return web.json_response({"error": "Key inválida"}, status=403)
+    info = {k: request.query[k][:16] for k in ("lid", "remote", "batt", "ac") if k in request.query}
+    request.app["mac_wake"].record_heartbeat(info)
+    return web.json_response({"ok": True})
+
+
+async def api_mac_status(request: web.Request) -> web.Response:
+    """Estado del último encendido/apagado y del último latido de la Mac."""
+    if request.query.get("key", "").strip() != mac_api_key():
+        return web.json_response({"error": "Key inválida"}, status=403)
+    return web.json_response(request.app["mac_wake"].snapshot())
 
 
 async def index_handler(request: web.Request) -> web.FileResponse:
@@ -1373,6 +1623,7 @@ async def index_handler(request: web.Request) -> web.FileResponse:
 async def on_startup(app: web.Application) -> None:
     engine = SmartHubEngine()
     app["engine"] = engine
+    app["mac_wake"] = MacWakeSupervisor()
     app["worker_task"] = asyncio.create_task(engine.background_worker())
 
 
@@ -1380,6 +1631,14 @@ async def on_cleanup(app: web.Application) -> None:
     task = app.get("worker_task")
     if task:
         task.cancel()
+    supervisor = app.get("mac_wake")
+    if supervisor and supervisor.task:
+        wake_task = supervisor.task
+        supervisor.cancel()
+        try:
+            await wake_task
+        except (asyncio.CancelledError, Exception):
+            pass
     engine: SmartHubEngine = app["engine"]
     if engine.listener:
         await engine.listener.stop()
@@ -1393,6 +1652,10 @@ def create_app() -> web.Application:
     app.on_cleanup.append(on_cleanup)
 
     app.router.add_get("/api/health", api_health)
+    # OJO: estas dos rutas NO cuelgan de /api/mac/ a propósito. En versiones anteriores
+    # cualquier /api/mac/<algo> desconocido se trataba como "apagar".
+    app.router.add_get("/api/mac-heartbeat", api_mac_heartbeat)
+    app.router.add_get("/api/mac-status", api_mac_status)
     app.router.add_get("/api/mac/{action}", api_mac_power)
     app.router.add_post("/api/auth/request-access", api_request_access)
     app.router.add_get("/api/auth/status", api_auth_status)
